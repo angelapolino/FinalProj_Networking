@@ -1,0 +1,6 @@
+{
+  "name": "DORSU SmartConnect",
+  "description": "Campus Wi-Fi Attendance and Real-Time Alert System for Davao Oriental State University (Flutter Phase 1 Design System & Interactive Prototype).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
