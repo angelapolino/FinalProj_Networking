@@ -1,5 +1,5 @@
 -- ============================================================================
--- DORSU SmartConnect - Phase 2 Initial PostgreSQL Schema
+-- DORSU SmartConnect - Phase 2 Initial PostgreSQL Schema (Security Hardened)
 -- Run in Supabase SQL Editor or via `supabase db push`
 -- ============================================================================
 
@@ -47,7 +47,7 @@ $$;
 -- 2. profiles (1:1 with auth.users)
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
-  full_name text not null,
+  full_name text not null check (length(trim(full_name)) >= 2),
   email text not null unique,
   institutional_id text unique,
   role public.user_role not null default 'student',
@@ -165,7 +165,10 @@ create table if not exists public.schedules (
   late_grace_mins integer not null default 30 check (late_grace_mins >= attendance_window_mins),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  check (end_time > start_time)
+  check (end_time > start_time),
+  -- Composite keys enable strict engine-level consistency on enrollments & attendance
+  unique (id, subject_id),
+  unique (id, subject_id, classroom_id)
 );
 
 create index if not exists idx_schedules_subject on public.schedules(subject_id);
@@ -185,7 +188,11 @@ create table if not exists public.enrollments (
   schedule_id uuid not null references public.schedules(id) on delete cascade,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  unique (student_id, schedule_id)
+  unique (student_id, schedule_id),
+  -- Guarantees enrollment.subject_id always matches schedules.subject_id
+  foreign key (schedule_id, subject_id)
+    references public.schedules(id, subject_id)
+    on delete cascade
 );
 
 create index if not exists idx_enrollments_student on public.enrollments(student_id);
@@ -203,13 +210,22 @@ create table if not exists public.attendance (
   subject_id uuid not null references public.subjects(id) on delete cascade,
   schedule_id uuid not null references public.schedules(id) on delete cascade,
   classroom_id uuid not null references public.classrooms(id) on delete restrict,
-  session_date date not null default current_date,
+  session_date date not null default (now() at time zone 'Asia/Manila')::date,
   time_in timestamptz not null default now(),
   status public.attendance_status not null,
   verification_method public.verification_method not null,
+  marked_by uuid references public.profiles(id) on delete set null,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  unique (student_id, schedule_id, session_date)
+  unique (student_id, schedule_id, session_date),
+  -- Guarantees student is enrolled in the target schedule
+  foreign key (student_id, schedule_id)
+    references public.enrollments(student_id, schedule_id)
+    on delete cascade,
+  -- Guarantees subject_id & classroom_id match the schedule definition
+  foreign key (schedule_id, subject_id, classroom_id)
+    references public.schedules(id, subject_id, classroom_id)
+    on delete restrict
 );
 
 create index if not exists idx_attendance_student_date on public.attendance(student_id, session_date desc);
@@ -232,7 +248,11 @@ create table if not exists public.announcements (
   target_audience text not null default 'all' check (target_audience in ('all', 'students', 'instructors', 'class')),
   date_posted timestamptz not null default now(),
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  check (
+    (target_audience = 'class' and schedule_id is not null)
+    or (target_audience <> 'class')
+  )
 );
 
 create index if not exists idx_announcements_date on public.announcements(date_posted desc);
@@ -309,7 +329,7 @@ create trigger trg_network_events_updated_at
   for each row execute function public.set_updated_at();
 
 -- ============================================================================
--- Security Triggers: Public Signup Always Defaults to Student & Locks Role
+-- Security Triggers: Signup Role Lock, Profile Immutability & Attendance Guard
 -- ============================================================================
 
 create or replace function public.handle_new_user()
@@ -333,7 +353,7 @@ begin
 
   -- SECURITY: Force 'student' role on self-registration regardless of client metadata.
   insert into public.profiles (id, full_name, email, institutional_id, role, account_status)
-  values (new.id, v_full_name, new.email, v_student_number, 'student', 'active');
+  values (new.id, v_full_name, lower(trim(new.email)), v_student_number, 'student', 'active');
 
   if v_student_number is not null then
     insert into public.students (profile_id, student_number, course, year_level, section)
@@ -349,7 +369,7 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_user();
 
--- Prevent non-admin callers from mutating role, account_status, or email via client updates
+-- Prevent non-admin callers from mutating id, email, role, account_status, institutional_id, or created_at
 create or replace function public.prevent_privilege_escalation()
 returns trigger
 language plpgsql
@@ -357,16 +377,22 @@ security definer
 set search_path = public
 as $$
 begin
-  -- Allow service_role / postgres migrations / dashboard SQL edits
+  -- Allow service_role / postgres migrations / Edge Functions
   if current_user in ('postgres', 'service_role') or auth.role() = 'service_role' then
     return new;
   end if;
 
-  -- Check if caller is an existing admin
+  -- Check if caller is an active administrator
   if not exists (
     select 1 from public.profiles p
     where p.id = auth.uid() and p.role = 'admin' and p.account_status = 'active'
   ) then
+    if new.id is distinct from old.id then
+      raise exception 'Profile ID cannot be modified';
+    end if;
+    if new.email is distinct from old.email then
+      raise exception 'Email can only be changed through Supabase Auth or an administrator';
+    end if;
     if new.role is distinct from old.role then
       raise exception 'Insufficient permissions to change user role';
     end if;
@@ -375,6 +401,9 @@ begin
     end if;
     if new.institutional_id is distinct from old.institutional_id then
       raise exception 'Institutional ID can only be updated by an administrator';
+    end if;
+    if new.created_at is distinct from old.created_at then
+      raise exception 'Creation timestamp cannot be modified';
     end if;
   end if;
 
@@ -386,3 +415,140 @@ drop trigger if exists trg_profiles_lock_privileges on public.profiles;
 create trigger trg_profiles_lock_privileges
   before update on public.profiles
   for each row execute function public.prevent_privilege_escalation();
+
+-- Prevent non-admin callers from altering notification content (only is_read / read_at allowed)
+create or replace function public.protect_notification_columns()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if current_user in ('postgres', 'service_role') or auth.role() = 'service_role' then
+    return new;
+  end if;
+
+  if not exists (
+    select 1 from public.profiles p
+    where p.id = auth.uid() and p.role = 'admin' and p.account_status = 'active'
+  ) then
+    if new.id is distinct from old.id
+      or new.profile_id is distinct from old.profile_id
+      or new.announcement_id is distinct from old.announcement_id
+      or new.title is distinct from old.title
+      or new.message is distinct from old.message
+      or new.created_at is distinct from old.created_at then
+      raise exception 'Users may only update notification read status';
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_notifications_protect_columns on public.notifications;
+create trigger trg_notifications_protect_columns
+  before update on public.notifications
+  for each row execute function public.protect_notification_columns();
+
+-- Validate attendance schedule time windows, days, and authorized verification paths
+create or replace function public.validate_attendance_record()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_sched record;
+  v_local_ts timestamp;
+  v_local_time time;
+  v_local_day text;
+  v_is_service boolean;
+  v_is_admin boolean;
+  v_is_assigned_instructor boolean;
+begin
+  v_is_service := (current_user in ('postgres', 'service_role') or auth.role() = 'service_role');
+
+  select
+    sc.id,
+    sc.instructor_id,
+    sc.start_time,
+    sc.end_time,
+    sc.days_of_week,
+    sc.attendance_window_mins,
+    sc.late_grace_mins
+  into v_sched
+  from public.schedules sc
+  where sc.id = new.schedule_id;
+
+  if not found then
+    raise exception 'Schedule % does not exist', new.schedule_id;
+  end if;
+
+  -- Check authorization for automated vs manual_override attendance
+  if new.verification_method in ('wifi', 'qr', 'router_event') then
+    if not v_is_service then
+      raise exception 'Automated attendance (%) must be verified by a trusted backend function', new.verification_method;
+    end if;
+
+    -- Evaluate campus local time (DORSU Mati, Philippines: Asia/Manila)
+    v_local_ts := new.time_in at time zone 'Asia/Manila';
+    v_local_time := v_local_ts::time;
+    v_local_day := lower(to_char(v_local_ts, 'Dy'));
+    new.session_date := v_local_ts::date;
+
+    if not exists (
+      select 1
+      from unnest(v_sched.days_of_week) as d
+      where left(lower(trim(d)), 3) = v_local_day
+    ) then
+      raise exception 'Class is not scheduled on %', to_char(v_local_ts, 'Day');
+    end if;
+
+    if v_local_time < (v_sched.start_time - interval '10 minutes')
+       or v_local_time > v_sched.end_time then
+      raise exception 'Attendance verification time (%) is outside class schedule (% - %)',
+        v_local_time, v_sched.start_time, v_sched.end_time;
+    end if;
+
+    -- Determine/enforce Present vs Late status from configured window & grace period
+    if v_local_time <= (v_sched.start_time + make_interval(mins => v_sched.attendance_window_mins)) then
+      new.status := 'present';
+    elsif v_local_time <= (v_sched.start_time + make_interval(mins => v_sched.late_grace_mins)) then
+      new.status := 'late';
+    else
+      raise exception 'Attendance grace window (% mins after %) has closed',
+        v_sched.late_grace_mins, v_sched.start_time;
+    end if;
+
+  elsif new.verification_method = 'manual_override' then
+    if not v_is_service then
+      v_is_admin := exists (
+        select 1 from public.profiles p
+        where p.id = auth.uid() and p.role = 'admin' and p.account_status = 'active'
+      );
+      v_is_assigned_instructor := exists (
+        select 1 from public.instructors ins
+        join public.profiles p on p.id = ins.profile_id
+        where ins.profile_id = auth.uid()
+          and p.role = 'instructor'
+          and p.account_status = 'active'
+          and ins.id = v_sched.instructor_id
+      );
+
+      if not (v_is_admin or v_is_assigned_instructor) then
+        raise exception 'Only an active administrator or assigned instructor can perform manual attendance overrides';
+      end if;
+
+      new.marked_by := auth.uid();
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_attendance_validate on public.attendance;
+create trigger trg_attendance_validate
+  before insert or update on public.attendance
+  for each row execute function public.validate_attendance_record();
